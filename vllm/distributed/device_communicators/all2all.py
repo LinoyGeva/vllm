@@ -340,6 +340,8 @@ class NixlEPAll2AllManager(All2AllManagerBase):
 
     _buffer: _NixlEPBufferState | None = None
     _lock = threading.RLock()
+    _pending_prepare_event: threading.Event | None = None
+    _pending_prepare_ranks: list[int] | None = None
 
     def __init__(self, cpu_group, tcp_store_group=None):
         assert tcp_store_group is not None
@@ -427,21 +429,42 @@ class NixlEPAll2AllManager(All2AllManagerBase):
         # Scale-up can safely connect standby ranks while leaving them masked.
         # Scale-down must not disconnect active ranks until commit.
         if target_ep_size > state.connected_ep_size:
-            self._connect_to_ep_size(target_ep_size, make_active=False)
+            ranks_to_connect = list(range(state.connected_ep_size, target_ep_size))
+            state.buffer.set_tcp_store_group(self.tcp_store_group.store)
+            event = state.buffer.connect_ranks_async(ranks_to_connect)
+            NixlEPAll2AllManager._pending_prepare_event = event
+            NixlEPAll2AllManager._pending_prepare_ranks = ranks_to_connect
 
     def commit_staged_state(self) -> None:
         """Commit staged NIXL EP state to the active communication set."""
+        # Wait for any pending async prepare to finish (outside the lock so
+        # traffic can continue until we actually need to commit).
+        pending_event = NixlEPAll2AllManager._pending_prepare_event
+        if pending_event is not None:
+            pending_event.wait()
+
         with NixlEPAll2AllManager._lock:
             assert NixlEPAll2AllManager._buffer is not None
             state = NixlEPAll2AllManager._buffer
             target_ep_size = self.world_size
 
-            if target_ep_size < state.connected_ep_size:
+            if NixlEPAll2AllManager._pending_prepare_event is not None:
+                # Async prepare completed — do the fast commit (views rebuild
+                # + device sync + unmask).
+                state.buffer.connect_ranks_commit(activate=True)
+                ranks = NixlEPAll2AllManager._pending_prepare_ranks
+                assert ranks is not None
+                state.connected_ep_size = target_ep_size
+                state.active_ep_size = target_ep_size
+                NixlEPAll2AllManager._pending_prepare_event = None
+                NixlEPAll2AllManager._pending_prepare_ranks = None
+            elif target_ep_size < state.connected_ep_size:
                 self._disconnect_to_ep_size(target_ep_size)
             elif target_ep_size > state.connected_ep_size:
                 self._connect_to_ep_size(target_ep_size, make_active=True)
-
-            self._unmask_connected_ranks(target_ep_size)
+                self._unmask_connected_ranks(target_ep_size)
+            else:
+                self._unmask_connected_ranks(target_ep_size)
 
     def _ensure_ep_size(self, *, stage: bool) -> None:
         if stage:
@@ -467,11 +490,21 @@ class NixlEPAll2AllManager(All2AllManagerBase):
                     num_experts_per_rank=num_experts_per_rank,
                 )
             else:
-                self._ensure_ep_size(stage=stage)
+                if stage:
+                    # Release the lock before launching the async prepare so
+                    # traffic is not blocked during network handshakes.
+                    pass
+                else:
+                    self._ensure_ep_size(stage=False)
 
             assert NixlEPAll2AllManager._buffer is not None
             handle = NixlEPAll2AllManager._buffer.buffer
-            return handle
+
+        # Staging (async prepare) runs outside the lock.
+        if state is not None and stage:
+            self._ensure_ep_size(stage=True)
+
+        return handle
 
     def dispatch(
         self,
