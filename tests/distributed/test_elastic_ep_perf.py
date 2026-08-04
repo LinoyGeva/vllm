@@ -238,6 +238,8 @@ class ScalePerfReport:
     prep_max_start_offset_s: float = float("nan")  # start - scale_start
     prep_max_end_before_gate_s: float = float("nan")  # prep_end - end
     base_max_lat_ms: float = float("nan")
+    # Wall clock at scale_start for correlating with server prep-timer logs.
+    scale_start_unix: float = float("nan")
     # Per-request timelines for plotting (times relative to scale_start).
     # Each point: {t_start_s, t_end_s, lat_ms, status}.
     prep_timeline: list[dict[str, float | int | None]] = field(default_factory=list)
@@ -519,6 +521,7 @@ def _scale_with_traffic_perf(
             time.sleep(warmup_s)
 
             scale_start = time.perf_counter()
+            scale_start_unix = time.time()
             assert _send_scale_command(server, new_dp_size)
             scale_end = time.perf_counter()
             scale_seconds = scale_end - scale_start
@@ -693,6 +696,7 @@ def _scale_with_traffic_perf(
         prep_max_start_offset_s=prep_max_start_offset_s,
         prep_max_end_before_gate_s=prep_max_end_before_gate_s,
         base_max_lat_ms=base_max_lat_ms,
+        scale_start_unix=scale_start_unix,
         # Times relative to scale_start so prep is [0, prep_seconds) and
         # baseline points sit at negative t.
         prep_timeline=_timeline(prep_samples, t0=scale_start),
