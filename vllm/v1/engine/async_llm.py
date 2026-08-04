@@ -1010,7 +1010,22 @@ class AsyncLLM(EngineClient):
             )
             return
 
+        t_prep = time.time()
+        logger.info(
+            "[Elastic EP][prep-timer] stage=scale_prepare event=start "
+            "t_wall=%.6f old_dp=%s new_dp=%s",
+            t_prep,
+            old_data_parallel_size,
+            new_data_parallel_size,
+        )
         await self.engine_core.prepare_elastic_ep(new_data_parallel_size)
+        t_prep_done = time.time()
+        logger.info(
+            "[Elastic EP][prep-timer] stage=scale_prepare event=end "
+            "t_wall=%.6f dt_ms=%.1f",
+            t_prep_done,
+            (t_prep_done - t_prep) * 1000.0,
+        )
 
         # recreate stat loggers
         if new_data_parallel_size > old_data_parallel_size and self.log_stats:

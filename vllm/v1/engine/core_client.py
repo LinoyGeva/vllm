@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import queue
 import sys
+import time
 import uuid
 import weakref
 from abc import ABC, abstractmethod
@@ -1645,6 +1646,13 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
     ) -> None:
         """Prepare scale up by creating new engine cores and reconfiguring
         existing ones."""
+        t_prep = time.time()
+        logger.info(
+            "[Elastic EP][prep-timer] stage=client_prepare event=start "
+            "t_wall=%.6f new_dp_size=%s",
+            t_prep,
+            new_data_parallel_size,
+        )
         self._setup_elastic_ep_reconfig_bootstrap()
 
         # Phase 1: Send reconfig messages to existing engines
@@ -1667,13 +1675,35 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
 
         # Phase 3: Wait for new engines to be created
         # and reconfig messages to be received
+        t_phase = time.time()
         await asyncio.gather(start_new_worker_future, *reconfig_futures)
+        t_after_gather = time.time()
+        logger.info(
+            "[Elastic EP][prep-timer] stage=client_reconfig_and_new_engines "
+            "event=end t_wall=%.6f dt_ms=%.1f",
+            t_after_gather,
+            (t_after_gather - t_phase) * 1000.0,
+        )
         ready_keys = [future.result() for future in reconfig_futures]
         ready_keys.extend(
             f"eep_ready/{rank}"
             for rank in range(len(self.core_engines), new_data_parallel_size)
         )
+        t_wait = time.time()
         await asyncio.to_thread(self._coord_store.wait, ready_keys)
+        t_ready = time.time()
+        logger.info(
+            "[Elastic EP][prep-timer] stage=client_wait_ready event=end "
+            "t_wall=%.6f dt_ms=%.1f",
+            t_ready,
+            (t_ready - t_wait) * 1000.0,
+        )
+        logger.info(
+            "[Elastic EP][prep-timer] stage=client_prepare event=end "
+            "t_wall=%.6f dt_ms=%.1f",
+            t_ready,
+            (t_ready - t_prep) * 1000.0,
+        )
         logger.info("[Elastic EP] Successfully started new engines")
 
     async def _commit_scale_up_elastic_ep(self, new_data_parallel_size: int) -> None:

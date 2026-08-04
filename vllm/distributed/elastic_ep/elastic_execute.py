@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
+import time
 import weakref
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
@@ -199,6 +200,12 @@ class ElasticEPScalingExecutor:
     def create_standby_groups(
         self, reconfig_request: ReconfigureDistributedRequest
     ) -> None:
+        t0 = time.time()
+        logger.info(
+            "[Elastic EP][prep-timer] stage=worker_create_standby_groups "
+            "event=start t_wall=%.6f",
+            t0,
+        )
         self.reconfig_request = reconfig_request
         new_dp_size = reconfig_request.new_data_parallel_size
         old_dp_size = get_dp_group().world_size
@@ -214,8 +221,21 @@ class ElasticEPScalingExecutor:
         )
         if new_dp_size < old_dp_size:
             self.stage_standby_moe_quant_methods()
+        t1 = time.time()
+        logger.info(
+            "[Elastic EP][prep-timer] stage=worker_create_standby_groups "
+            "event=end t_wall=%.6f dt_ms=%.1f",
+            t1,
+            (t1 - t0) * 1000.0,
+        )
 
     def transfer_weights(self, old_dp_size: int, new_dp_size: int) -> None:
+        t0 = time.time()
+        logger.info(
+            "[Elastic EP][prep-timer] stage=worker_transfer_weights "
+            "event=start t_wall=%.6f",
+            t0,
+        )
         standby_dp_group = get_standby_dp_group()
         assert standby_dp_group is not None
         # Broadcast old_dp_size to all workers in standby group
@@ -260,6 +280,14 @@ class ElasticEPScalingExecutor:
                 expert_weights=model.expert_weights,
             )
         torch.accelerator.synchronize()
+        t1 = time.time()
+        logger.info(
+            "[Elastic EP][prep-timer] stage=worker_transfer_weights "
+            "event=end t_wall=%.6f dt_ms=%.1f ranks_to_send=%s",
+            t1,
+            (t1 - t0) * 1000.0,
+            ranks_to_send,
+        )
 
     def broadcast_expert_mapping(self) -> None:
         standby_dp_group = get_standby_dp_group()
@@ -300,6 +328,12 @@ class ElasticEPScalingExecutor:
         )
 
     def stage_standby_moe_quant_methods(self) -> None:
+        t0 = time.time()
+        logger.info(
+            "[Elastic EP][prep-timer] stage=worker_stage_standby_moe_quant "
+            "event=start t_wall=%.6f",
+            t0,
+        )
         standby_dp_group = get_standby_dp_group()
         standby_ep_group = get_standby_ep_group()
         model = self.worker.model_runner.get_model()
@@ -317,6 +351,16 @@ class ElasticEPScalingExecutor:
                 )
                 if staged_quant_method is not None:
                     self._staged_moe_quant_methods[module] = staged_quant_method
+        t1 = time.time()
+        logger.info(
+            "[Elastic EP][prep-timer] stage=worker_stage_standby_moe_quant "
+            "event=end t_wall=%.6f dt_ms=%.1f num_moe_modules=%s "
+            "num_staged=%s",
+            t1,
+            (t1 - t0) * 1000.0,
+            len(moe_modules),
+            len(self._staged_moe_quant_methods),
+        )
 
     def _commit_staged_moe_quant_methods(self) -> None:
         model = self.worker.model_runner.get_model()

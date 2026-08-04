@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import enum
+import time
 import weakref
 from concurrent.futures import Future
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias
@@ -89,6 +90,8 @@ class ElasticEPScalingState:
         self._prepare_runner = SingleMethodAsyncRunner()
         self._prepare_future: Future[Any] | None = None
         self._new_dp_sync: tuple[object, Any] | None = None
+        # Wall-clock stage timers for correlating prepare latency spikes.
+        self._prep_timer_starts: dict[str, float] = {}
         self.state: EngineState
         if scale_type == "scale_up":
             self.state = (
@@ -119,6 +122,34 @@ class ElasticEPScalingState:
 
     def _collective_rpc(self, *args, **kwargs):
         return self.model_executor.collective_rpc(*args, **kwargs)
+
+    def _prep_timer_start(self, stage: str) -> None:
+        if stage in self._prep_timer_starts:
+            return
+        t_wall = time.time()
+        self._prep_timer_starts[stage] = t_wall
+        logger.info(
+            "[Elastic EP][prep-timer] stage=%s event=start t_wall=%.6f "
+            "worker_type=%s dp_rank=%s",
+            stage,
+            t_wall,
+            self.worker_type,
+            self.engine_core.dp_rank,
+        )
+
+    def _prep_timer_end(self, stage: str) -> None:
+        t0 = self._prep_timer_starts.pop(stage, None)
+        t_wall = time.time()
+        dt_ms = (t_wall - t0) * 1000.0 if t0 is not None else -1.0
+        logger.info(
+            "[Elastic EP][prep-timer] stage=%s event=end t_wall=%.6f "
+            "dt_ms=%.1f worker_type=%s dp_rank=%s",
+            stage,
+            t_wall,
+            dt_ms,
+            self.worker_type,
+            self.engine_core.dp_rank,
+        )
 
     def _execute_async(self, execute_method: str, *args) -> bool:
         if self._prepare_future is None:
@@ -166,28 +197,43 @@ class ElasticEPScalingState:
         assert self.old_dp_group is not None
 
         if state == ScaleUpExistingEngineState.CREATE_STANDBY_GROUPS:
+            self._prep_timer_start("create_standby_groups")
             if not self._create_standby_groups():
                 return False
+            self._prep_timer_end("create_standby_groups")
             self.state = ScaleUpExistingEngineState.STAGE_QUANT_METHODS
             return True
 
         elif state == ScaleUpExistingEngineState.STAGE_QUANT_METHODS:
+            self._prep_timer_start("stage_standby_moe_quant_methods")
             if not self._execute_async("stage_standby_moe_quant_methods"):
                 return False
+            self._prep_timer_end("stage_standby_moe_quant_methods")
             self.state = ScaleUpExistingEngineState.TRANSFER_WEIGHTS
             return True
 
         elif state == ScaleUpExistingEngineState.TRANSFER_WEIGHTS:
+            self._prep_timer_start("transfer_weights")
             if not self._transfer_weights():
                 return False
+            self._prep_timer_end("transfer_weights")
             self.state = ScaleUpExistingEngineState.SYNC_KV_CACHE_MEMORY_SIZE
             return True
 
         elif state == ScaleUpExistingEngineState.SYNC_KV_CACHE_MEMORY_SIZE:
+            self._prep_timer_start("sync_kv_cache_memory_size")
             if not self._sync_kv_cache_memory_size():
                 return False
+            self._prep_timer_end("sync_kv_cache_memory_size")
             self.state = ScaleUpExistingEngineState.COMMIT_SCALE_UP
             self._mark_ready_for_switch()
+            logger.info(
+                "[Elastic EP][prep-timer] stage=mark_ready_for_switch "
+                "event=end t_wall=%.6f worker_type=%s dp_rank=%s",
+                time.time(),
+                self.worker_type,
+                self.engine_core.dp_rank,
+            )
             return True
 
         elif state == ScaleUpExistingEngineState.COMMIT_SCALE_UP:

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -423,7 +424,27 @@ class NixlEPAll2AllManager(All2AllManagerBase):
 
         state.buffer.set_tcp_store_group(self.tcp_store_group.store)
         ranks_to_connect = list(range(state.connected_ep_size, ep_size))
+        t0 = time.time()
+        logger.info(
+            "[Elastic EP][prep-timer] stage=connect_ranks event=start "
+            "t_wall=%.6f activate=%s ranks=%s connected_ep_size=%s "
+            "target_ep_size=%s",
+            t0,
+            make_active,
+            ranks_to_connect,
+            state.connected_ep_size,
+            ep_size,
+        )
         state.buffer.connect_ranks(ranks_to_connect, activate=make_active)
+        t1 = time.time()
+        logger.info(
+            "[Elastic EP][prep-timer] stage=connect_ranks event=end "
+            "t_wall=%.6f dt_ms=%.1f activate=%s ranks=%s",
+            t1,
+            (t1 - t0) * 1000.0,
+            make_active,
+            ranks_to_connect,
+        )
         state.connected_ep_size = ep_size
         if make_active:
             state.active_ep_size = ep_size
