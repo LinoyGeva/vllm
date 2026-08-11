@@ -8,11 +8,13 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 import torch.distributed
 
+import vllm.envs as envs
 from vllm.config import ParallelConfig
 from vllm.distributed import (
     stateless_destroy_torch_distributed_process_group,
 )
 from vllm.distributed.elastic_ep.async_utils import SingleMethodAsyncRunner
+from vllm.distributed.elastic_ep.prep_trace import prep_range
 from vllm.distributed.utils import get_cached_tcp_store_client
 from vllm.logger import init_logger
 from vllm.v1.engine import (
@@ -422,7 +424,12 @@ class ElasticEPScalingState:
 
     def _commit_new_dp_group(self):
         old_dp_group = self.old_dp_group
-        stateless_destroy_torch_distributed_process_group(old_dp_group)
+        # Zero-downtime: keep old-group teardown (NCCL comm abort/barrier) off
+        # the publish critical path; reclaim it after the engine has switched.
+        defer_destroy = envs.VLLM_ELASTIC_EP_ZERO_DOWNTIME
+        if not defer_destroy:
+            with prep_range("commit_new_dp_group.destroy_old_group"):
+                stateless_destroy_torch_distributed_process_group(old_dp_group)
         assert self.new_dp_group is not None
         new_dp_group = self.new_dp_group
         self.engine_core.dp_group = new_dp_group
@@ -436,13 +443,17 @@ class ElasticEPScalingState:
             dtype=torch.int32,
             device="cpu",
         )
-        torch.distributed.all_reduce(
-            tensor, op=torch.distributed.ReduceOp.MAX, group=new_dp_group
-        )
+        with prep_range("commit_new_dp_group.counter_all_reduce"):
+            torch.distributed.all_reduce(
+                tensor, op=torch.distributed.ReduceOp.MAX, group=new_dp_group
+            )
         data = tensor.tolist()
         self.engine_core.engines_running = bool(data[0])
         self.engine_core.current_wave = int(data[1])
         self.engine_core.step_counter = int(data[2])
+        if defer_destroy:
+            with prep_range("commit_new_dp_group.destroy_old_group_deferred"):
+                stateless_destroy_torch_distributed_process_group(old_dp_group)
         if new_dp_group.rank() == 0:
             logger.info("[Elastic EP] Switched to new setup")
 
