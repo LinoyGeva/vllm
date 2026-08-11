@@ -1929,10 +1929,7 @@ class DPEngineCoreProc(EngineCoreProc):
             if self.eep_scaling_state is not None:
                 state = self.eep_scaling_state
                 if state.commit_requested or not state.is_ready_for_switch():
-                    from vllm.distributed.elastic_ep.prep_trace import nvtx_range
-
-                    with nvtx_range("engine_progress"):
-                        state.progress()
+                    state.progress()
                 if state.is_complete():
                     if state.worker_type == "removing":
                         raise SystemExit
@@ -1989,17 +1986,11 @@ class DPEngineCoreProc(EngineCoreProc):
         if self.step_counter % 32 != 0:
             return True
 
-        # Trace the old-rank per-step DP coordination so nsys can distinguish an
-        # empty serving stream caused by this cross-rank barrier from one caused
-        # by scale preparation work.
-        from vllm.distributed.elastic_ep.prep_trace import nvtx_range
-
-        with nvtx_range("dp_sync_state"):
-            has_unfinished, pause_consensus = ParallelConfig.sync_dp_state(
-                self.dp_group,
-                has_unfinished=local_unfinished,
-                pending_pause=self.pending_pause,
-            )
+        has_unfinished, pause_consensus = ParallelConfig.sync_dp_state(
+            self.dp_group,
+            has_unfinished=local_unfinished,
+            pending_pause=self.pending_pause,
+        )
 
         if pause_consensus:
             self.ignore_start_dp_wave = True

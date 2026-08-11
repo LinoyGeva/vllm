@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import contextlib
 import gc
 import time
 import weakref
@@ -14,7 +13,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed import P2POp
 
-import vllm.envs as envs
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.compilation.wrapper import reset_compile_wrapper
@@ -29,7 +27,6 @@ from vllm.distributed import (
     get_tp_group,
 )
 from vllm.distributed.elastic_ep.async_utils import SingleMethodAsyncRunner
-from vllm.distributed.elastic_ep.prep_trace import prep_range
 from vllm.distributed.elastic_ep.standby_state import (
     create_standby_groups,
     get_standby_dp_group,
@@ -59,35 +56,6 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
         FusedMoEMethodBase,
     )
-
-_transfer_stream: torch.cuda.Stream | None = None
-
-
-def _get_transfer_stream() -> torch.cuda.Stream:
-    """Dedicated stream for elastic-EP weight transfer.
-
-    Isolating transfers from the serving stream lets old ranks keep dispatching
-    while weights stream to newcomers: we wait on this stream only (thread-local
-    ``stream.synchronize()``) instead of a device-wide ``synchronize()`` that
-    would drain the serving stream.
-    """
-    global _transfer_stream
-    if _transfer_stream is None:
-        _transfer_stream = torch.cuda.Stream()
-    return _transfer_stream
-
-
-def _finish_transfer() -> None:
-    """Complete queued weight transfers without a device-wide barrier.
-
-    Under ``VLLM_ELASTIC_EP_ZERO_DOWNTIME`` the transfer runs on a dedicated
-    stream, so only that stream is synchronized. Otherwise fall back to the
-    original device-wide synchronize.
-    """
-    if envs.VLLM_ELASTIC_EP_ZERO_DOWNTIME and torch.cuda.is_available():
-        _get_transfer_stream().synchronize()
-    else:
-        torch.accelerator.synchronize()
 
 
 def batch_transfer_weights(
@@ -303,25 +271,15 @@ class ElasticEPScalingExecutor:
         ranks_to_send = list(range(old_dp_size + recv_begin, old_dp_size + recv_end))
 
         model = self.worker.model_runner.get_model()
-        with prep_range(
-            "worker_transfer_weights.send",
-            ranks_to_send=ranks_to_send,
-            zero_downtime=int(envs.VLLM_ELASTIC_EP_ZERO_DOWNTIME),
-        ):
-            if envs.VLLM_ELASTIC_EP_ZERO_DOWNTIME and torch.cuda.is_available():
-                transfer_ctx = torch.cuda.stream(_get_transfer_stream())
-            else:
-                transfer_ctx = contextlib.nullcontext()
-            with transfer_ctx:
-                for new_worker_rank in sorted(ranks_to_send):
-                    batch_transfer_weights(
-                        model=model,
-                        is_sender=True,
-                        peer_rank=new_worker_rank,
-                        dp_group=standby_dp_group,
-                        expert_weights=model.expert_weights,
-                    )
-            _finish_transfer()
+        for new_worker_rank in sorted(ranks_to_send):
+            batch_transfer_weights(
+                model=model,
+                is_sender=True,
+                peer_rank=new_worker_rank,
+                dp_group=standby_dp_group,
+                expert_weights=model.expert_weights,
+            )
+        torch.accelerator.synchronize()
         t1 = time.time()
         logger.info(
             "[Elastic EP][prep-timer] stage=worker_transfer_weights "
@@ -619,21 +577,14 @@ class ElasticEPScalingExecutor:
             logger.info("[Elastic EP] Expert resharding completed")
 
     def commit_scale_up(self, switch: bool) -> None:
-        with prep_range("commit_scale_up", switch=int(switch)):
-            if switch:
-                with prep_range("commit_scale_up.broadcast_expert_mapping"):
-                    self.broadcast_expert_mapping()
-                with prep_range("commit_scale_up.switch_and_prepare"):
-                    self.switch_and_prepare()
-            else:
-                mapping, _, num_valid_experts = self.receive_expert_mapping()
-                self.worker.model_runner.setup_eplb_from_mapping(
-                    mapping, num_valid_experts
-                )
-            with prep_range("commit_scale_up.eplb_reshuffle"):
-                self._perform_eplb_reshuffle()
-            with prep_range("commit_scale_up.warm_and_capture"):
-                self.warm_and_capture()
+        if switch:
+            self.broadcast_expert_mapping()
+            self.switch_and_prepare()
+        else:
+            mapping, _, num_valid_experts = self.receive_expert_mapping()
+            self.worker.model_runner.setup_eplb_from_mapping(mapping, num_valid_experts)
+        self._perform_eplb_reshuffle()
+        self.warm_and_capture()
 
     def commit_scale_down(self, new_dp_size: int, removing: bool) -> None:
         self.perform_scale_down_eplb_reshuffle(new_dp_size)
@@ -689,24 +640,14 @@ class ElasticEPScalingExecutor:
             for module in model.modules()
             if is_moe_layer(module)
         ]
-        with prep_range(
-            "worker_receive_weights",
-            sender_rank=sender_rank,
-            zero_downtime=int(envs.VLLM_ELASTIC_EP_ZERO_DOWNTIME),
-        ):
-            if envs.VLLM_ELASTIC_EP_ZERO_DOWNTIME and torch.cuda.is_available():
-                transfer_ctx = torch.cuda.stream(_get_transfer_stream())
-            else:
-                transfer_ctx = contextlib.nullcontext()
-            with transfer_ctx:
-                batch_transfer_weights(
-                    model=model,
-                    is_sender=False,
-                    peer_rank=sender_rank,
-                    dp_group=dp_group,
-                    expert_weights=expert_weights,
-                )
-            _finish_transfer()
+        batch_transfer_weights(
+            model=model,
+            is_sender=False,
+            peer_rank=sender_rank,
+            dp_group=dp_group,
+            expert_weights=expert_weights,
+        )
+        torch.accelerator.synchronize()
 
     def receive_expert_mapping(self) -> tuple[torch.Tensor, int, int]:
         dp_group = get_dp_group()

@@ -276,8 +276,6 @@ if TYPE_CHECKING:
     making the server model-name agnostic. Useful for proxy/gateway scenarios."""
     VLLM_ELASTIC_EP_SCALE_UP_LAUNCH: bool = False
     VLLM_ELASTIC_EP_DRAIN_REQUESTS: bool = False
-    VLLM_ELASTIC_EP_ZERO_DOWNTIME: bool = False
-    VLLM_ELASTIC_EP_PREP_NVTX: bool = False
     VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: bool = True
     VLLM_NIXL_EP_MAX_NUM_RANKS: int = 32
     VLLM_XPU_ENABLE_XPU_GRAPH: bool = False
@@ -1920,18 +1918,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # scaling command in elastic EP.
     "VLLM_ELASTIC_EP_DRAIN_REQUESTS": lambda: bool(
         int(os.getenv("VLLM_ELASTIC_EP_DRAIN_REQUESTS", "0"))
-    ),
-    # Keep existing ranks serving on the old topology while scale-up preparation
-    # (weight transfer, NIXL connect/import, EPLB build) runs in inactive state.
-    # When enabled, old-rank weight transfer avoids device-wide synchronization
-    # and new-group engine counters are pre-synced so commit only publishes.
-    "VLLM_ELASTIC_EP_ZERO_DOWNTIME": lambda: bool(
-        int(os.getenv("VLLM_ELASTIC_EP_ZERO_DOWNTIME", "0"))
-    ),
-    # Emit NVTX ranges around elastic EP scale-up prepare/commit stages so nsys
-    # can attribute old-rank submission gaps to specific prepare work.
-    "VLLM_ELASTIC_EP_PREP_NVTX": lambda: bool(
-        int(os.getenv("VLLM_ELASTIC_EP_PREP_NVTX", "0"))
     ),
     # If set to 1, enable CUDA graph memory estimation during memory profiling.
     # This profiles CUDA graph memory usage to provide more accurate KV cache

@@ -494,43 +494,8 @@ class NixlEPAll2AllManager(All2AllManagerBase):
                 self._disconnect_to_ep_size(target_ep_size)
             elif target_ep_size > state.connected_ep_size:
                 self._connect_to_ep_size(target_ep_size, make_active=True)
-            elif (
-                envs.VLLM_ELASTIC_EP_ZERO_DOWNTIME
-                and hasattr(state.buffer, "is_scale_stage_pending")
-                and state.buffer.is_scale_stage_pending()
-            ):
-                # Ranks were imported during staging (activate=False); commit is
-                # publication-only. connect_ranks(activate=True) on the staged
-                # range triggers the C++ slot swap (_publish_staged_slot_locked)
-                # and unmasks them without any loadRemoteMD/import work. Gated by
-                # the flag so pinned older NIXL builds are unaffected.
-                self._publish_staged_ep_slot(target_ep_size)
 
             self._unmask_connected_ranks(target_ep_size)
-
-    def _publish_staged_ep_slot(self, target_ep_size: int) -> None:
-        assert NixlEPAll2AllManager._buffer is not None
-        state = NixlEPAll2AllManager._buffer
-        staged_ranks = list(range(state.active_ep_size, target_ep_size))
-        if not staged_ranks:
-            return
-        t0 = time.time()
-        logger.info(
-            "[Elastic EP][prep-timer] stage=publish_staged_slot event=start "
-            "t_wall=%.6f ranks=%s",
-            t0,
-            staged_ranks,
-        )
-        state.buffer.publish_staged_ranks(staged_ranks)
-        t1 = time.time()
-        logger.info(
-            "[Elastic EP][prep-timer] stage=publish_staged_slot event=end "
-            "t_wall=%.6f dt_ms=%.1f ranks=%s",
-            t1,
-            (t1 - t0) * 1000.0,
-            staged_ranks,
-        )
-        state.active_ep_size = target_ep_size
 
     def _ensure_ep_size(self, *, stage: bool) -> None:
         if stage:
