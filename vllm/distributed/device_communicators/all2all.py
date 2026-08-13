@@ -399,6 +399,15 @@ class NixlEPAll2AllManager(All2AllManagerBase):
         assert NixlEPAll2AllManager._buffer is None, (
             "NIXL EP buffer already initialized"
         )
+        # Peers import this whole region when they connect, so oversizing it
+        # directly lengthens connect_ranks during scale-up.
+        logger.info(
+            "[Elastic EP] NIXL EP buffer sized for %d ranks (%d live), "
+            "num_rdma_bytes=%d",
+            self.max_num_ep_ranks,
+            self.world_size,
+            num_rdma_bytes,
+        )
         buffer = Buffer(
             rank=self.rank,
             tcp_store_group=self.tcp_store_group.store,
